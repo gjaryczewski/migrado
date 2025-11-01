@@ -75,7 +75,8 @@ public partial class SnapshotWorkerTest
         channels.ExportCompleted.Writer.Complete();
 
         // Act: Wait for worker to finish
-        await workerTask; 
+        await workerTask;
+        await Task.Delay(5_000); // Give some time for the drop operation to complete
 
         // Assert: Check that snapshot was dropped
         using (var connection = new SqlConnection(connectionString))
