@@ -1,0 +1,49 @@
+version: '3.8'
+
+# Define persistent volumes for MSSQL data only.
+volumes:
+  mssql_data:
+
+services:
+  # 1. SFTP Server Service
+  sftp_server:
+    image: atmoz/sftp:alpine
+    container_name: sftp_server
+    ports:
+      - "2222:22"
+    # User 'sftpuser' password 'pass', UID 1001
+    command: sftpuser:KqX7a3z90hKtUyEx:1001
+    volumes:
+      # Bind Mount 1: SFTP Data - Shared content for the SFTP user
+      # Host access: Use the 'sftp_files_data' folder on your Windows machine
+      - ./sftp_files_data:/home/sftpuser/data
+
+  # 2. MSSQL Server Service
+  db:
+    image: mcr.microsoft.com/mssql/server:2025-latest
+    container_name: mssql_server
+    ports:
+      - "1433:1433"
+    environment:
+      SA_PASSWORD: "dmcBTLp2m5smoTxM7rkQ"
+      ACCEPT_EULA: "Y"
+    volumes:
+      - mssql_data:/var/opt/mssql
+
+  # 3. C# Console Application Service
+  app:
+    build: .
+    container_name: csharp_app
+    depends_on:
+      - db
+      - sftp_server
+    restart: on-failure
+    volumes:
+      # Bind Mount 2: C# App Local Persistent Data
+      # Host access: Use the 'app_local_data' folder on your Windows machine
+      # This single bind mount will contain ALL app-specific persistent files:
+      # - SQLite DB file
+      # - appsettings.json
+      # - Downloaded file cache
+      # - Upload staging area
+      - ./app_local_data:/app/data
