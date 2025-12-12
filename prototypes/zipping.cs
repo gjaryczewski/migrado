@@ -1,26 +1,36 @@
-﻿using System.IO.Compression;
+﻿/*
+{
+  "ConnectionStrings": {
+    "SqliteDb": "Data Source=FileExchange.db"
+  },
+  "ZipSettings": {
+    "RootFolderPath": "C:\\Temp\\SourceFolders", 
+    "OutputFolderPath": "C:\\Temp\\SFTP_Ready"
+  }
+}
+*/
+
+using System.IO.Compression;
 using System.Security.Cryptography;
-using Dapper; // Added Dapper namespace
+using Dapper;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 
 public class Program
 {
-    private static IConfigurationRoot _configuration;
     private const string TargetTableName = "FoldersToProcess";
 
     public static async Task Main(string[] args)
     {
         // 1. Configuration Setup
-        _configuration = new ConfigurationBuilder()
+        var configuration = new ConfigurationBuilder()
             .SetBasePath(Directory.GetCurrentDirectory())
             .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true)
             .Build();
 
-        string sqliteConnectionString = _configuration.GetConnectionString("SqliteDb")!;
-        string rootPath = _configuration["ZipSettings:RootFolderPath"]!;
-        string outputPath = _configuration["ZipSettings:OutputFolderPath"]!;
-        string zipPassword = _configuration["ZipSettings:ZipPassword"]!;
+        string sqliteConnectionString = configuration.GetConnectionString("SqliteDb")!;
+        string rootPath = configuration["ZipSettings:RootFolderPath"]!;
+        string outputPath = configuration["ZipSettings:OutputFolderPath"]!;
 
         // Ensure directories exist
         EnsureDirectoryExists(rootPath);
@@ -51,26 +61,19 @@ public class Program
             return;
         }
 
-        // 4. Create ZIP File with Password
+        // Create ZIP File
         Console.Write($"1. Creating ZIP archive at: {zipFilePath}...");
         
         try
         {
-            // Delete existing file if present (to avoid overwriting/appending issues)
             if (File.Exists(zipFilePath))
             {
                 File.Delete(zipFilePath);
             }
-            
-            // System.IO.Compression.ZipFile supports creating a password-protected ZIP only with 
-            // the additional "DotNetZip" or "SharpZipLib" packages. Since the user requested a simple solution 
-            // using the built-in libraries, we'll demonstrate the core logic with a comment 
-            // indicating where the password would be applied if an external library were used.
 
-            // Using built-in ZipFile class (Does NOT support password-protection directly in .NET Standard)
             ZipFile.CreateFromDirectory(sourceDirectory, zipFilePath, CompressionLevel.Fastest, false);
             
-            Console.WriteLine("Done. (NOTE: Built-in .NET Zipping does not support passwords. Use an external library like SharpZipLib for password protection.)");
+            Console.WriteLine("File zipped.");
         }
         catch (Exception ex)
         {
