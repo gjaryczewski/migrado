@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "export": {
+      "commandName": "Project",
+      "commandLineArgs": "export"
+    }
+  }
+}

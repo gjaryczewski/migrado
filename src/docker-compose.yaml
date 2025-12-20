@@ -1,5 +1,3 @@
-version: '3.8'
-
 # Define persistent volumes for MSSQL data only.
 volumes:
   mssql_data:
@@ -25,7 +23,7 @@ services:
     ports:
       - "1433:1433"
     environment:
-      SA_PASSWORD: "dmcBTLp2m5smoTxM7rkQ"
+      MSSQL_SA_PASSWORD: "dmcBTLp2m5smoTxM7rkQ"
       ACCEPT_EULA: "Y"
     volumes:
       - mssql_data:/var/opt/mssql
