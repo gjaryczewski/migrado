@@ -460,7 +460,6 @@ class ExportWorkflow
             client.Connect();
             _logger.LogInformation("Successfully connected to SFTP server");
 
-            EnsureRemoteDirectoryExists(client, _settings.Upload.Sftp.RemotePath);
             UploadZipFile(client);
             UploadChecksumFile(client);
 
@@ -471,16 +470,6 @@ class ExportWorkflow
         {
             _logger.LogError(ex, "Failed to transfer files to SFTP server");
             throw;
-        }
-    }
-
-    private void EnsureRemoteDirectoryExists(SftpClient client, string remotePath)
-    {
-        if (!client.Exists(remotePath))
-        {
-            _logger.LogInformation("Creating remote directory: {RemotePath}", remotePath);
-            client.CreateDirectory(remotePath);
-            _logger.LogInformation("Remote directory created");
         }
     }
 
