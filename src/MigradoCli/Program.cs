@@ -1,7 +1,11 @@
 ﻿using System.ComponentModel;
+using System.Data;
+using System.Text.Json;
 using System.Threading.Channels;
     
 using Dapper;
+
+using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -36,15 +40,31 @@ internal class Program
     }
 }
 
+record DatabaseExportSettings
+{
+    public string Name { get; init; } = string.Empty;
+    public string ConnectionString { get; init; } = string.Empty;
+    public string[] PreScripts { get; init; } = [];
+    public string[] Tables { get; init; } = [];
+    public string[] PostScripts { get; init; } = [];
+    public string[] Reports { get; init; } = [];
+}
+
+record OutputSettings
+{
+    public required string RootPath { get; init; }
+}
+
 record ExportSettings
 {
-    public string[] Databases { get; init; } = [];
+    public required DatabaseExportSettings[] Databases { get; init; }
+    public required OutputSettings Output { get; init; }
 }
 
 record LoggingSettings
 {
-    public string DatabasePath { get; init; } = "logs.db";
-    public string MinimumLevel { get; init; } = "Information";
+    public required string DatabasePath { get; init; }
+    public required string MinimumLevel { get; init; }
 }
 
 record LogEntry(DateTime Timestamp, string Level, string Category, string Message, string? Exception, string TraceId);
@@ -70,7 +90,7 @@ class AppLogging
     public static ILoggerFactory CreateLoggerFactory(IConfiguration configuration, string traceId)
     {
         var loggingSettings = configuration.GetSection("Logging:SQLite").Get<LoggingSettings>()
-            ?? new LoggingSettings();
+            ?? throw new ArgumentException("Logging settings are not configured properly.");
 
         return LoggerFactory.Create(builder =>
         {
@@ -95,7 +115,7 @@ class ExportCommand : Command<ExportCommandSettings>
 {
     public override int Execute(CommandContext context, ExportCommandSettings commandSettings, CancellationToken cancellationToken)
     {
-        Console.WriteLine($"Starting export command...");
+        Console.WriteLine($"Export command started.");
 
         var traceId = commandSettings.TraceId ?? Guid.NewGuid().ToString();        
         Console.WriteLine($"Trace activity with the following command:\n\tmigrado logs --trace-id {traceId}");
@@ -110,7 +130,6 @@ class ExportCommand : Command<ExportCommandSettings>
         var result = new ExportWorkflow(loggerFactory.CreateLogger<ExportWorkflow>(), settings).Run();
 
         Console.WriteLine("Export command finished.");
-
         return result;
     }
 }
@@ -119,11 +138,17 @@ class ExportWorkflow
 {
     private readonly ILogger<ExportWorkflow> _logger;
     private readonly ExportSettings _settings;
+    private readonly JsonSerializerOptions _jsonOptions;
 
     public ExportWorkflow(ILogger<ExportWorkflow> logger, ExportSettings settings)
     {
         _logger = logger;
         _settings = settings;
+        _jsonOptions = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
     }
 
     public int Run()
@@ -133,12 +158,203 @@ class ExportWorkflow
             throw new ArgumentException("No databases configured for export.");
         }
 
+        _logger.LogInformation("Export workflow started.");
+
+        PrepareOutputDirectory();
+
         foreach (var database in _settings.Databases)
         {
-            _logger.LogInformation("Processing database: {DatabaseName}", database);
+            _logger.LogInformation("Processing database: {DatabaseName}", database.Name);
+
+            try
+            {
+                using var connection = ConnectToDatabase(database);
+
+                RunPreScripts(connection, database);
+                DumpTables(connection, database);
+                RunPostScripts(connection, database);
+                RunReports(connection, database);
+
+                _logger.LogInformation("Successfully processed database: {DatabaseName}", database.Name);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to process database: {DatabaseName}", database.Name);
+                return -1;
+            }
         }
 
+        _logger.LogInformation("Export workflow finished.");
         return 0;
+    }
+
+    private void PrepareOutputDirectory()
+    {
+        Directory.CreateDirectory(_settings.Output.RootPath);
+        _logger.LogInformation("Output directory: {OutputPath}", Path.GetFullPath(_settings.Output.RootPath));
+    }
+
+    private IDbConnection ConnectToDatabase(DatabaseExportSettings database)
+    {
+        _logger.LogInformation("Connecting to database: {DatabaseName}", database.Name);
+
+        var connection = new SqlConnection(database.ConnectionString);
+        connection.Open();
+
+        _logger.LogInformation("Successfully connected to database: {DatabaseName}", database.Name);
+        return connection;
+    }
+
+    private void RunPreScripts(IDbConnection connection, DatabaseExportSettings database)
+    {
+        if (database.PreScripts is null || database.PreScripts.Length == 0)
+        {
+            _logger.LogInformation("No pre-scripts configured for database: {DatabaseName}", database.Name);
+            return;
+        }
+
+        _logger.LogInformation("Running {Count} pre-script(s) for database: {DatabaseName}", database.PreScripts.Length, database.Name);
+
+        var scriptsDirectory = Path.Combine("export", database.Name, "prescripts");
+
+        foreach (var scriptPath in database.PreScripts)
+        {
+            var fullPath = Path.Combine(scriptsDirectory, scriptPath);
+            ExecuteScriptFile(connection, fullPath, "pre-script");
+        }
+
+        _logger.LogInformation("Completed pre-scripts for database: {DatabaseName}", database.Name);
+    }
+
+    private void DumpTables(IDbConnection connection, DatabaseExportSettings database)
+    {
+        if (database.Tables is null || database.Tables.Length == 0)
+        {
+            _logger.LogInformation("No tables configured for export from database: {DatabaseName}", database.Name);
+            return;
+        }
+
+        _logger.LogInformation("Dumping {Count} table(s) from database: {DatabaseName}", database.Tables.Length, database.Name);
+
+        foreach (var table in database.Tables)
+        {
+            DumpTable(connection, database.Name, table);
+        }
+
+        _logger.LogInformation("Completed table dumps for database: {DatabaseName}", database.Name);
+    }
+
+    private void DumpTable(IDbConnection connection, string databaseName, string tableName)
+    {
+        _logger.LogInformation("Dumping table: {TableName} from database: {DatabaseName}", tableName, databaseName);
+
+        var fileName = $"{databaseName}_{tableName}.json";
+        var outputPath = Path.Combine(_settings.Output.RootPath, fileName);
+
+        var data = connection.Query($"SELECT * FROM {tableName}");
+        
+        var jsonData = new
+        {
+            Database = databaseName,
+            Table = tableName,
+            ExportedAt = DateTime.UtcNow,
+            RowCount = data.Count(),
+            Data = data
+        };
+
+        var json = JsonSerializer.Serialize(jsonData, _jsonOptions);
+        File.WriteAllText(outputPath, json);
+
+        _logger.LogInformation("Exported {RowCount} row(s) from table {TableName} to {OutputPath}", 
+            jsonData.RowCount, tableName, outputPath);
+    }
+
+    private void RunPostScripts(IDbConnection connection, DatabaseExportSettings database)
+    {
+        if (database.PostScripts is null || database.PostScripts.Length == 0)
+        {
+            _logger.LogInformation("No post-scripts configured for database: {DatabaseName}", database.Name);
+            return;
+        }
+
+        _logger.LogInformation("Running {Count} post-script(s) for database: {DatabaseName}", database.PostScripts.Length, database.Name);
+
+        var scriptsDirectory = Path.Combine("export", database.Name, "postscripts");
+
+        foreach (var scriptPath in database.PostScripts)
+        {
+            var fullPath = Path.Combine(scriptsDirectory, scriptPath);
+            ExecuteScriptFile(connection, fullPath, "post-script");
+        }
+
+        _logger.LogInformation("Completed post-scripts for database: {DatabaseName}", database.Name);
+    }
+
+    private void RunReports(IDbConnection connection, DatabaseExportSettings database)
+    {
+        if (database.Reports is null || database.Reports.Length == 0)
+        {
+            _logger.LogInformation("No reports configured for database: {DatabaseName}", database.Name);
+            return;
+        }
+
+        _logger.LogInformation("Running {Count} report(s) for database: {DatabaseName}", database.Reports.Length, database.Name);
+
+        foreach (var reportPath in database.Reports)
+        {
+            var fullPath = Path.Combine("export", database.Name, "reports", reportPath);
+            ExecuteReportScript(connection, database.Name, fullPath);
+        }
+
+        _logger.LogInformation("Completed reports for database: {DatabaseName}", database.Name);
+    }
+
+    private void ExecuteScriptFile(IDbConnection connection, string scriptPath, string scriptType)
+    {
+        _logger.LogInformation("Executing {ScriptType}: {ScriptPath}", scriptType, scriptPath);
+
+        if (!File.Exists(scriptPath))
+        {
+            throw new FileNotFoundException($"Script file not found: {scriptPath}");
+        }
+
+        var script = File.ReadAllText(scriptPath);
+        connection.Execute(script);
+
+        _logger.LogInformation("Successfully executed {ScriptType}: {ScriptPath}", scriptType, scriptPath);
+    }
+
+    private void ExecuteReportScript(IDbConnection connection, string databaseName, string scriptPath)
+    {
+        _logger.LogInformation("Executing report script: {ScriptPath} for database: {DatabaseName}", scriptPath, databaseName);
+
+        if (!File.Exists(scriptPath))
+        {
+            throw new FileNotFoundException($"Report script file not found: {scriptPath}");
+        }
+
+        var script = File.ReadAllText(scriptPath);
+        var results = connection.Query(script);
+
+        var reportName = Path.GetFileNameWithoutExtension(scriptPath);
+        var fileName = $"{databaseName}_report_{reportName}.json";
+        var outputPath = Path.Combine(_settings.Output.RootPath, fileName);
+
+        var jsonData = new
+        {
+            Database = databaseName,
+            Report = reportName,
+            ScriptPath = scriptPath,
+            ExecutedAt = DateTime.UtcNow,
+            RowCount = results.Count(),
+            Data = results
+        };
+
+        var json = JsonSerializer.Serialize(jsonData, _jsonOptions);
+        File.WriteAllText(outputPath, json);
+
+        _logger.LogInformation("Report {ReportName} results ({RowCount} row(s)) written to: {OutputPath}", 
+            reportName, jsonData.RowCount, outputPath);
     }
 }
 
@@ -151,6 +367,11 @@ class SqliteLoggerProvider : ILoggerProvider
 
     public SqliteLoggerProvider(string databasePath, string traceId)
     {
+        if (string.IsNullOrWhiteSpace(databasePath))
+        {
+            throw new FileNotFoundException("Path to the logging database is not set. Check appsettings.json, section Logging:SQLite:DatabasePath.");
+        }
+
         _databasePath = databasePath;
         _traceId = traceId;
         _channel = Channel.CreateUnbounded<LogEntry>(new UnboundedChannelOptions
@@ -234,7 +455,9 @@ class SqliteLogger : ILogger
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
         if (!IsEnabled(logLevel))
+        {
             return;
+        }
 
         var message = formatter(state, exception);
         var entry = new LogEntry(DateTime.UtcNow, logLevel.ToString(), _categoryName, message, exception?.ToString(), _traceId);
