@@ -1,5 +1,7 @@
 ﻿using System.ComponentModel;
 using System.Data;
+using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Channels;
     
@@ -9,6 +11,8 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+
+using Renci.SshNet;
 
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -55,10 +59,26 @@ record OutputSettings
     public required string RootPath { get; init; }
 }
 
+record SftpSettings
+{
+    public required string Host { get; init; }
+    public required int Port { get; init; }
+    public required string Username { get; init; }
+    public required string Password { get; init; }
+    public required string RemotePath { get; init; }
+}
+
+record UploadSettings
+{
+    public required string RootPath { get; init; }
+    public required SftpSettings Sftp { get; init; }
+}
+
 record ExportSettings
 {
     public required DatabaseExportSettings[] Databases { get; init; }
     public required OutputSettings Output { get; init; }
+    public required UploadSettings Upload { get; init; }
 }
 
 record LoggingSettings
@@ -139,6 +159,8 @@ class ExportWorkflow
     private readonly ILogger<ExportWorkflow> _logger;
     private readonly ExportSettings _settings;
     private readonly JsonSerializerOptions _jsonOptions;
+    private string _zipFilePath = string.Empty;
+    private string _checksumFilePath = string.Empty;
 
     public ExportWorkflow(ILogger<ExportWorkflow> logger, ExportSettings settings)
     {
@@ -183,6 +205,10 @@ class ExportWorkflow
                 return -1;
             }
         }
+
+        CompressOutputFiles();
+        CalculateChecksum();
+        TransferToSftpShare();
 
         _logger.LogInformation("Export workflow finished.");
         return 0;
@@ -355,6 +381,133 @@ class ExportWorkflow
 
         _logger.LogInformation("Report {ReportName} results ({RowCount} row(s)) written to: {OutputPath}", 
             reportName, jsonData.RowCount, outputPath);
+    }
+
+    private void CompressOutputFiles()
+    {
+        _logger.LogInformation("Compressing output files...");
+
+        var jsonFiles = Directory.GetFiles(_settings.Output.RootPath, "*.json");
+
+        if (jsonFiles.Length == 0)
+        {
+            _logger.LogWarning("No JSON files found to compress in: {OutputPath}", _settings.Output.RootPath);
+            return;
+        }
+
+        Directory.CreateDirectory(_settings.Upload.RootPath);
+
+        var timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+        var zipFileName = $"export_{timestamp}.zip";
+        _zipFilePath = Path.Combine(_settings.Upload.RootPath, zipFileName);
+
+        using (var zipArchive = ZipFile.Open(_zipFilePath, ZipArchiveMode.Create))
+        {
+            foreach (var jsonFile in jsonFiles)
+            {
+                var entryName = Path.GetFileName(jsonFile);
+                zipArchive.CreateEntryFromFile(jsonFile, entryName, CompressionLevel.Optimal);
+                _logger.LogInformation("Added {FileName} to archive", entryName);
+            }
+        }
+
+        _logger.LogInformation("Compressed {FileCount} file(s) to: {ZipPath}", jsonFiles.Length, _zipFilePath);
+    }
+
+    private void CalculateChecksum()
+    {
+        if (string.IsNullOrEmpty(_zipFilePath) || !File.Exists(_zipFilePath))
+        {
+            _logger.LogWarning("No ZIP file found to calculate checksum");
+            return;
+        }
+
+        _logger.LogInformation("Calculating checksum for: {ZipPath}", _zipFilePath);
+
+        using var stream = File.OpenRead(_zipFilePath);
+        var hashBytes = SHA256.HashData(stream);
+        var checksum = BitConverter.ToString(hashBytes).Replace("-", string.Empty).ToLowerInvariant();
+
+        _checksumFilePath = $"{_zipFilePath}.sha256";
+        var checksumContent = $"{checksum} *{Path.GetFileName(_zipFilePath)}";
+        File.WriteAllText(_checksumFilePath, checksumContent);
+
+        _logger.LogInformation("Checksum calculated and saved to: {ChecksumPath}", _checksumFilePath);
+        _logger.LogInformation("SHA256: {Checksum}", checksum);
+    }
+
+    private void TransferToSftpShare()
+    {
+        if (string.IsNullOrEmpty(_zipFilePath) || !File.Exists(_zipFilePath))
+        {
+            _logger.LogWarning("No ZIP file found to transfer");
+            return;
+        }
+
+        if (string.IsNullOrEmpty(_checksumFilePath) || !File.Exists(_checksumFilePath))
+        {
+            _logger.LogWarning("No checksum file found to transfer");
+            return;
+        }
+
+        _logger.LogInformation("Connecting to SFTP server: {Host}:{Port}", _settings.Upload.Sftp.Host, _settings.Upload.Sftp.Port);
+
+        try
+        {
+            using var client = new SftpClient(_settings.Upload.Sftp.Host, _settings.Upload.Sftp.Port,
+                _settings.Upload.Sftp.Username, _settings.Upload.Sftp.Password);
+
+            client.Connect();
+            _logger.LogInformation("Successfully connected to SFTP server");
+
+            EnsureRemoteDirectoryExists(client, _settings.Upload.Sftp.RemotePath);
+            UploadZipFile(client);
+            UploadChecksumFile(client);
+
+            client.Disconnect();
+            _logger.LogInformation("SFTP transfer completed successfully");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to transfer files to SFTP server");
+            throw;
+        }
+    }
+
+    private void EnsureRemoteDirectoryExists(SftpClient client, string remotePath)
+    {
+        if (!client.Exists(remotePath))
+        {
+            _logger.LogInformation("Creating remote directory: {RemotePath}", remotePath);
+            client.CreateDirectory(remotePath);
+            _logger.LogInformation("Remote directory created");
+        }
+    }
+
+    private void UploadZipFile(SftpClient client)
+    {
+        var zipFileName = Path.GetFileName(_zipFilePath);
+        var remoteZipPath = $"{_settings.Upload.Sftp.RemotePath}/{zipFileName}";
+
+        using (var zipStream = File.OpenRead(_zipFilePath))
+        {
+            _logger.LogInformation("Uploading ZIP file: {FileName} ({FileSize} bytes)", zipFileName, zipStream.Length);
+            client.UploadFile(zipStream, remoteZipPath, true);
+            _logger.LogInformation("Successfully uploaded ZIP file to: {RemotePath}", remoteZipPath);
+        }
+    }
+
+    private void UploadChecksumFile(SftpClient client)
+    {
+        var checksumFileName = Path.GetFileName(_checksumFilePath);
+        var remoteChecksumPath = $"{_settings.Upload.Sftp.RemotePath}/{checksumFileName}";
+
+        using (var checksumStream = File.OpenRead(_checksumFilePath))
+        {
+            _logger.LogInformation("Uploading checksum file: {FileName} ({FileSize} bytes)", checksumFileName, checksumStream.Length);
+            client.UploadFile(checksumStream, remoteChecksumPath, true);
+            _logger.LogInformation("Successfully uploaded checksum file to: {RemotePath}", remoteChecksumPath);
+        }
     }
 }
 

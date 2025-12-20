@@ -3,18 +3,20 @@ volumes:
   mssql_data:
 
 services:
-  # 1. SFTP Server Service
   sftp_server:
     image: atmoz/sftp:alpine
     container_name: sftp_server
     ports:
       - "2222:22"
-    # User 'sftpuser' password 'pass', UID 1001
-    command: sftpuser:KqX7a3z90hKtUyEx:1001
+    command: >
+      exporter:KqX7a3z90hKtUyEx:1001:1001
+      importer:Bx9pL2m7nKwRtVzQ:1002:1002
     volumes:
-      # Bind Mount 1: SFTP Data - Shared content for the SFTP user
-      # Host access: Use the 'sftp_files_data' folder on your Windows machine
-      - ./sftp_files_data:/home/sftpuser/data
+      # Shared volumes for both users
+      - ./sftp_data/export:/home/exporter/export
+      - ./sftp_data/import:/home/exporter/import:ro
+      - ./sftp_data/export:/home/importer/export:ro
+      - ./sftp_data/import:/home/importer/import
 
   # 2. MSSQL Server Service
   db:
@@ -28,20 +30,20 @@ services:
     volumes:
       - mssql_data:/var/opt/mssql
 
-  # 3. C# Console Application Service
-  app:
-    build: .
-    container_name: csharp_app
-    depends_on:
-      - db
-      - sftp_server
-    restart: on-failure
-    volumes:
-      # Bind Mount 2: C# App Local Persistent Data
-      # Host access: Use the 'app_local_data' folder on your Windows machine
-      # This single bind mount will contain ALL app-specific persistent files:
-      # - SQLite DB file
-      # - appsettings.json
-      # - Downloaded file cache
-      # - Upload staging area
-      - ./app_local_data:/app/data
+  # # 3. C# Console Application Service
+  # app:
+  #   build: .
+  #   container_name: csharp_app
+  #   depends_on:
+  #     - db
+  #     - sftp_server
+  #   restart: on-failure
+  #   volumes:
+  #     # Bind Mount 2: C# App Local Persistent Data
+  #     # Host access: Use the 'app_local_data' folder on your Windows machine
+  #     # This single bind mount will contain ALL app-specific persistent files:
+  #     # - SQLite DB file
+  #     # - appsettings.json
+  #     # - Downloaded file cache
+  #     # - Upload staging area
+  #     - ./app_local_data:/app/data
