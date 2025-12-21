@@ -9,14 +9,9 @@ services:
     ports:
       - "2222:22"
     command: >
-      exporter:KqX7a3z90hKtUyEx:1001:1001
-      importer:Bx9pL2m7nKwRtVzQ:1002:1002
+      sftpuser:KqX7a3z90hKtUyEx:1001:1001
     volumes:
-      # Shared volumes for both users
-      - ./sftp_data/export:/home/exporter/export
-      - ./sftp_data/import:/home/exporter/import:ro
-      - ./sftp_data/export:/home/importer/export:ro
-      - ./sftp_data/import:/home/importer/import
+      - ./sftp_data:/home/sftpuser/data
 
   # 2. MSSQL Server Service
   db:
